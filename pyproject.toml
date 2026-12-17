@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "colab-coder"
-version = "0.1.0"
+version = "2.0.0"
 description = "Distill DeepSeek-V4.1-Flash-1214 + permissive OSS agent trajectories into Qwen3.8-27B on Colab Ultra and serve on Colab Pro 5TB"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"

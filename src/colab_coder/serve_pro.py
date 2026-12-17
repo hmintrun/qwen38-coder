@@ -101,6 +101,9 @@ def build_vllm_serve_command(
     gpu_memory_utilization: float = 0.92,
     quantization: str | None = None,
     max_lora_rank: int = 64,
+    enable_prefix_caching: bool = False,
+    kv_cache_dtype: str | None = None,
+    max_num_seqs: int | None = None,
 ) -> list[str]:
     """Return the ``vllm serve`` argv for an OpenAI-compatible tool-calling endpoint."""
     cmd = [
@@ -125,6 +128,12 @@ def build_vllm_serve_command(
         cmd += ["--api-key", api_key]
     if quantization:
         cmd += ["--quantization", quantization]
+    if enable_prefix_caching:
+        cmd += ["--enable-prefix-caching"]
+    if kv_cache_dtype:
+        cmd += ["--kv-cache-dtype", kv_cache_dtype]
+    if max_num_seqs is not None:
+        cmd += ["--max-num-seqs", str(max_num_seqs)]
     if lora_dir:
         # vLLM defaults max_lora_rank=16; our adapters use r=32.
         cmd += [
