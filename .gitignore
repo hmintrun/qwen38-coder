@@ -1,0 +1,28 @@
+# Python & uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Secrets & local runtime outputs
+.env
+.env.*
+*.key
+*.pem
+artifacts/
+outputs/
+checkpoints/
+local_dry_run_out/
+*.gguf
+*.safetensors
+
+# Orca / temp worker spec files
+.orca_specs/
