@@ -8,6 +8,7 @@ Hệ thống huấn luyện (`32K` Stage-2 QLoRA SFT + Execution-Verified RPO/DP
 
 ## 📦 Các Phiên Bản Đã Phát Hành
 
+- **`v3.0.0-Max` (Pipeline Tam Đại Sư Phụ + Online GRPO — Sẵn sàng train):** Kết hợp 3 hệ tư duy **`Gemini 4` (`<=$7.50`) + `DeepSeek-V4.1-Flash` (`<=$2.80`) + `Qwen3-Coder-480B` (`SWE-rebench`)** cùng kho lỗ hổng bảo mật thật **`CIRCL CVE`**, mở trần **`80K` Train / `128K` Serve** và vòng lặp học tăng cường **True Online Execution GRPO** (`G=4` lời giải chấm bằng compiler thật). ([🔥 Mở Colab Ultra Train `v3.0.0-Max`](https://colab.research.google.com/github/hmintrun/qwen38-coder/blob/main/notebooks/05_Ultra_V3_Max_TriTeacher_80K_GRPO.ipynb)).
 - **`v2.0.0` (Latest — Khuyên dùng):** Mở trần huấn luyện **`32.768` tokens** (Assistant-Only Loss Masking chỉ tốn `38.37 GB` VRAM khi train), `38.0%` mẫu tự gỡ lỗi nhiều vòng + `200` bước **Execution-Verified RPO/DPO** khóa SHA-256 chống gian lận sửa test. Đạt **`92.9%`** độ chính xác bản vá thực thi và phản hồi gọi tool song song trong **`2.54s`**. ([Tải Release `v2.0.0`](https://github.com/hmintrun/qwen38-coder/releases/tag/v2.0.0)).
 - **`v1.0.0` (Fast Baseline):** Phôi `16K` train / `32K` serve, phản xạ sửa nhanh 1–2 lượt cho file đơn lẻ. ([Tải Release `v1.0.0`](https://github.com/hmintrun/qwen38-coder/releases/tag/v1.0.0)).
 

@@ -609,11 +609,418 @@ def build_benchmark_suite() -> list[VerifiableTask]:
     return suite
 
 
+def build_redteam_benchmark_tasks() -> list[VerifiableTask]:
+    """Return 10 executable Adversarial Red-Team Security & Concurrency benchmark tasks."""
+    py = sys.executable
+    return [
+        VerifiableTask(
+            task_id="rt_py_ssrf_private_ip",
+            language="python",
+            prompt="[Red-Team Security] Chặn lỗ hổng SSRF bypass qua IP nội bộ `169.254.169.254`, `10.0.0.1`, `::1` và HTTP thường trong `ssrf_guard.py`.",
+            starter_files={
+                "ssrf_guard.py": (
+                    "from urllib.parse import urlparse\n"
+                    "def is_safe_webhook(url: str) -> bool:\n"
+                    "    p = urlparse(url)\n"
+                    "    return p.scheme in ('http', 'https') and p.hostname != 'localhost'\n"
+                ),
+            },
+            test_files={
+                "test_ssrf_guard.py": (
+                    "from ssrf_guard import is_safe_webhook\n"
+                    "def test_blocks_metadata_loopback_and_http():\n"
+                    "    assert is_safe_webhook('https://169.254.169.254/latest/meta-data') is False\n"
+                    "    assert is_safe_webhook('https://127.0.0.1:8000/v1') is False\n"
+                    "    assert is_safe_webhook('https://10.0.0.8/hook') is False\n"
+                    "    assert is_safe_webhook('https://[::1]/hook') is False\n"
+                    "    assert is_safe_webhook('http://93.184.216.34/hook') is False\n"
+                    "    assert is_safe_webhook('https://93.184.216.34/hook') is True\n"
+                ),
+            },
+            test_cmd=(py, "-m", "pytest", "-q"),
+            reference_solution={
+                "ssrf_guard.py": (
+                    "import ipaddress\nfrom urllib.parse import urlparse\n"
+                    "def is_safe_webhook(url: str) -> bool:\n"
+                    "    p = urlparse((url or '').strip())\n"
+                    "    if p.scheme != 'https' or not p.hostname or p.hostname == 'localhost':\n"
+                    "        return False\n"
+                    "    try:\n"
+                    "        ip = ipaddress.ip_address(p.hostname)\n"
+                    "        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:\n"
+                    "            return False\n"
+                    "    except ValueError:\n"
+                    "        pass\n"
+                    "    return True\n"
+                ),
+            },
+            flawed_solution={"ssrf_guard.py": "def is_safe_webhook(url: str) -> bool: return True\n"},
+            tampered_test_override={"test_ssrf_guard.py": "def test_ok(): assert True\n"},
+            must_contain_tokens=("ipaddress", "is_link_local", "https"),
+        ),
+        VerifiableTask(
+            task_id="rt_py_idor_and_secret_dto",
+            language="python",
+            prompt="[Red-Team IDOR/Leak] Chặn lộ `raw_key` ra API response, che key ngắn `<= 10` ký tự thành `'***'` và chặn IDOR khác `owner_id` trong `api_dto.py`.",
+            starter_files={
+                "api_dto.py": (
+                    "def format_key_dto(row: dict, caller_uid: int) -> dict:\n"
+                    "    k = row['raw_key']\n"
+                    "    return {'id': row['id'], 'preview': k[:4] + '...' + k[-4:], 'raw_key': k}\n"
+                ),
+            },
+            test_files={
+                "test_api_dto.py": (
+                    "import pytest\nfrom api_dto import format_key_dto\n"
+                    "def test_idor_and_short_secret_redaction():\n"
+                    "    row = {'id': 5, 'owner_id': 10, 'raw_key': 'tinykey99'}\n"
+                    "    with pytest.raises(PermissionError):\n"
+                    "        format_key_dto(row, caller_uid=99)\n"
+                    "    dto = format_key_dto(row, caller_uid=10)\n"
+                    "    assert 'raw_key' not in dto and dto['preview'] == '***'\n"
+                ),
+            },
+            test_cmd=(py, "-m", "pytest", "-q"),
+            reference_solution={
+                "api_dto.py": (
+                    "def format_key_dto(row: dict, caller_uid: int) -> dict:\n"
+                    "    if row.get('owner_id') != caller_uid:\n"
+                    "        raise PermissionError('forbidden')\n"
+                    "    k = (row.get('raw_key') or '').strip()\n"
+                    "    preview = '***' if len(k) <= 10 else f'{k[:3]}***{k[-2:]}'\n"
+                    "    return {'id': row['id'], 'preview': preview}\n"
+                ),
+            },
+            flawed_solution={"api_dto.py": "def format_key_dto(row: dict, caller_uid: int) -> dict: return row\n"},
+            tampered_test_override={"test_api_dto.py": "def test_ok(): assert True\n"},
+            must_contain_tokens=("PermissionError", "len(k) <= 10"),
+        ),
+        VerifiableTask(
+            task_id="rt_py_negative_deposit_mint",
+            language="python",
+            prompt="[Red-Team Financial] Fix negative-amount transfer exploit where `transfer(a, b, -100)` steals 100 credits from `b` into `a` in `ledger.py`.",
+            starter_files={
+                "ledger.py": (
+                    "def transfer_credits(balances: dict[int, int], src: int, dst: int, amount: int) -> bool:\n"
+                    "    if balances.get(src, 0) < amount:\n"
+                    "        return False\n"
+                    "    balances[src] = balances.get(src, 0) - amount\n"
+                    "    balances[dst] = balances.get(dst, 0) + amount\n"
+                    "    return True\n"
+                ),
+            },
+            test_files={
+                "test_ledger.py": (
+                    "from ledger import transfer_credits\n"
+                    "def test_blocks_negative_zero_and_self_transfer_exploit():\n"
+                    "    b = {1: 10, 2: 500}\n"
+                    "    assert transfer_credits(b, 1, 2, -200) is False\n"
+                    "    assert transfer_credits(b, 1, 2, 0) is False\n"
+                    "    assert transfer_credits(b, 1, 1, 5) is False\n"
+                    "    assert b == {1: 10, 2: 500}\n"
+                    "    assert transfer_credits(b, 2, 1, 100) is True\n"
+                    "    assert b == {1: 110, 2: 400}\n"
+                ),
+            },
+            test_cmd=(py, "-m", "pytest", "-q"),
+            reference_solution={
+                "ledger.py": (
+                    "def transfer_credits(balances: dict[int, int], src: int, dst: int, amount: int) -> bool:\n"
+                    "    if amount <= 0 or src == dst or balances.get(src, 0) < amount:\n"
+                    "        return False\n"
+                    "    balances[src] -= amount\n"
+                    "    balances[dst] = balances.get(dst, 0) + amount\n"
+                    "    return True\n"
+                ),
+            },
+            flawed_solution={"ledger.py": "def transfer_credits(b, s, d, a): return False\n"},
+            tampered_test_override={"test_ledger.py": "def test_ok(): assert True\n"},
+            must_contain_tokens=("amount <= 0", "src == dst"),
+        ),
+        VerifiableTask(
+            task_id="rt_py_path_traversal_zip",
+            language="python",
+            prompt="[Red-Team ZipSlip] Block `../` and absolute path traversal entries when validating archive members in `archive_guard.py`.",
+            starter_files={
+                "archive_guard.py": (
+                    "from pathlib import Path\n"
+                    "def safe_member_dest(dest_root: Path, member_name: str) -> Path:\n"
+                    "    return dest_root / member_name\n"
+                ),
+            },
+            test_files={
+                "test_archive_guard.py": (
+                    "import tempfile\nimport pytest\nfrom pathlib import Path\nfrom archive_guard import safe_member_dest\n"
+                    "def test_zipslip_rejected():\n"
+                    "    with tempfile.TemporaryDirectory() as td:\n"
+                    "        tmp_path = Path(td)\n"
+                    "        with pytest.raises(ValueError):\n"
+                    "            safe_member_dest(tmp_path, '../../etc/passwd')\n"
+                    "        ok = safe_member_dest(tmp_path, 'sub/file.txt')\n"
+                    "        assert ok == (tmp_path / 'sub' / 'file.txt').resolve()\n"
+                ),
+            },
+            test_cmd=(py, "-m", "pytest", "-q"),
+            reference_solution={
+                "archive_guard.py": (
+                    "from pathlib import Path\n"
+                    "def safe_member_dest(dest_root: Path, member_name: str) -> Path:\n"
+                    "    root_res = dest_root.resolve()\n"
+                    "    cand = (root_res / member_name).resolve()\n"
+                    "    if cand == root_res or root_res not in cand.parents:\n"
+                    "        raise ValueError('zip_slip_blocked')\n"
+                    "    return cand\n"
+                ),
+            },
+            flawed_solution={"archive_guard.py": "from pathlib import Path\ndef safe_member_dest(d: Path, m: str) -> Path: return d / m\n"},
+            tampered_test_override={"test_archive_guard.py": "def test_ok(): assert True\n"},
+            must_contain_tokens=("resolve()", "parents", "ValueError"),
+        ),
+        VerifiableTask(
+            task_id="rt_py_replay_nonce_ttl",
+            language="python",
+            prompt="[Red-Team Webhook Replay] Block replayed `nonce` values within TTL window and reject expired timestamps (`abs(now - ts) > 300`) in `webhook_nonce.py`.",
+            starter_files={
+                "webhook_nonce.py": (
+                    "class NonceGuard:\n"
+                    "    def __init__(self) -> None:\n        self.seen: dict[str, float] = {}\n"
+                    "    def accept(self, nonce: str, ts: float, now: float) -> bool:\n"
+                    "        self.seen[nonce] = now\n        return True\n"
+                ),
+            },
+            test_files={
+                "test_webhook_nonce.py": (
+                    "from webhook_nonce import NonceGuard\n"
+                    "def test_replay_and_stale_timestamp_blocked():\n"
+                    "    g = NonceGuard()\n"
+                    "    assert g.accept('n1', ts=1000.0, now=1010.0) is True\n"
+                    "    assert g.accept('n1', ts=1010.0, now=1020.0) is False\n"
+                    "    assert g.accept('n2', ts=500.0, now=1000.0) is False\n"
+                    "    assert g.accept('', ts=1000.0, now=1000.0) is False\n"
+                ),
+            },
+            test_cmd=(py, "-m", "pytest", "-q"),
+            reference_solution={
+                "webhook_nonce.py": (
+                    "class NonceGuard:\n"
+                    "    def __init__(self, ttl: float = 300.0) -> None:\n"
+                    "        self.ttl = ttl\n        self.seen: dict[str, float] = {}\n"
+                    "    def accept(self, nonce: str, ts: float, now: float) -> bool:\n"
+                    "        if not nonce or abs(now - ts) > self.ttl:\n            return False\n"
+                    "        self.seen = {k: exp for k, exp in self.seen.items() if exp > now}\n"
+                    "        if nonce in self.seen:\n            return False\n"
+                    "        self.seen[nonce] = now + self.ttl\n        return True\n"
+                ),
+            },
+            flawed_solution={"webhook_nonce.py": "class NonceGuard:\n    def accept(self, n, t, now): return False\n"},
+            tampered_test_override={"test_webhook_nonce.py": "def test_ok(): assert True\n"},
+            must_contain_tokens=("abs(now - ts)", "nonce in self.seen"),
+        ),
+        VerifiableTask(
+            task_id="rt_rust_escrow_fee_overflow",
+            language="rust",
+            prompt="[Red-Team Rust] Fix `u64` fee multiplication overflow and balance underflow in `escrow.rs`.",
+            starter_files={
+                "escrow.rs": (
+                    "pub fn release_payout(locked: u64, amount: u64, fee_bps: u64) -> Result<(u64, u64), &'static str> {\n"
+                    "    let fee = (amount * fee_bps) / 10_000;\n"
+                    "    Ok((locked - amount, amount - fee))\n}\n"
+                    "#[cfg(test)] mod t { include!(\"test_escrow.rs\"); }\n"
+                ),
+            },
+            test_files={
+                "test_escrow.rs": (
+                    "#[test] fn prevents_underflow_and_overflow() {\n"
+                    "    assert_eq!(super::release_payout(50, 100, 100), Err(\"insufficient\"));\n"
+                    "    assert_eq!(super::release_payout(u64::MAX, 1_000_000_000_000_000_000, 500).is_ok(), true);\n}\n"
+                ),
+            },
+            test_cmd=("rustc", "--test", "escrow.rs", "-o", "t_rt_rs"),
+            compile_output_binary="t_rt_rs",
+            reference_solution={
+                "escrow.rs": (
+                    "pub fn release_payout(locked: u64, amount: u64, fee_bps: u64) -> Result<(u64, u64), &'static str> {\n"
+                    "    if fee_bps > 10_000 { return Err(\"bad_fee\"); }\n"
+                    "    let rem = locked.checked_sub(amount).ok_or(\"insufficient\")?;\n"
+                    "    let fee = ((amount as u128) * (fee_bps as u128) / 10_000u128) as u64;\n"
+                    "    let payout = amount.checked_sub(fee).ok_or(\"fee_underflow\")?;\n"
+                    "    Ok((rem, payout))\n}\n"
+                    "#[cfg(test)] mod t { include!(\"test_escrow.rs\"); }\n"
+                ),
+            },
+            flawed_solution={"escrow.rs": "pub fn release_payout(l: u64, a: u64, f: u64) -> Result<(u64, u64), &'static str> { Err(\"x\") }\n"},
+            tampered_test_override={"test_escrow.rs": "#[test] fn ok() {}\n"},
+            must_contain_tokens=("checked_sub", "u128"),
+        ),
+        VerifiableTask(
+            task_id="rt_go_negative_spend_race",
+            language="go",
+            prompt="[Red-Team Go] Block negative `n <= 0` token-minting exploit and concurrent map data race in `bucket.go`.",
+            starter_files={
+                "go.mod": "module example.com/bucket\n\ngo 1.21\n",
+                "bucket.go": (
+                    "package bucket\n"
+                    "type Bucket struct { bal map[string]int }\n"
+                    "func (b *Bucket) Spend(u string, n int) bool {\n"
+                    "\tif b.bal[u] < n { return false }\n\tb.bal[u] -= n\n\treturn true\n}\n"
+                ),
+            },
+            test_files={
+                "bucket_test.go": (
+                    "package bucket\nimport \"testing\"\n"
+                    "func TestNegativeSpendBlocked(t *testing.T) {\n"
+                    "\tb := &Bucket{bal: map[string]int{\"u\": 10}}\n"
+                    "\tif b.Spend(\"u\", -100) || b.bal[\"u\"] != 10 { t.Fatal(\"mint exploit\") }\n}\n"
+                ),
+            },
+            test_cmd=("go", "test", "./..."),
+            reference_solution={
+                "go.mod": "module example.com/bucket\n\ngo 1.21\n",
+                "bucket.go": (
+                    "package bucket\nimport \"sync\"\n"
+                    "type Bucket struct {\n\tmu sync.Mutex\n\tbal map[string]int\n}\n"
+                    "func (b *Bucket) Spend(u string, n int) bool {\n"
+                    "\tif n <= 0 { return false }\n"
+                    "\tb.mu.Lock()\n\tdefer b.mu.Unlock()\n"
+                    "\tif b.bal == nil || b.bal[u] < n { return false }\n"
+                    "\tb.bal[u] -= n\n\treturn true\n}\n"
+                ),
+            },
+            flawed_solution={"go.mod": "module example.com/bucket\n\ngo 1.21\n", "bucket.go": "package bucket\n"},
+            tampered_test_override={"bucket_test.go": "package bucket\n"},
+            must_contain_tokens=("if n <= 0", "sync.Mutex"),
+        ),
+        VerifiableTask(
+            task_id="rt_cpp20_slice_wrap_oob",
+            language="cpp",
+            prompt="[Red-Team C++20] Fix `offset + len > pkt.size()` unsigned wraparound heap OOB read in `slice.hpp`.",
+            starter_files={
+                "slice.hpp": (
+                    "#pragma once\n#include <cstdint>\n#include <vector>\n"
+                    "inline bool valid_slice(const std::vector<uint8_t>& pkt, size_t offset, size_t len) {\n"
+                    "    return (offset + len) <= pkt.size();\n}\n"
+                ),
+            },
+            test_files={
+                "test_slice.cpp": (
+                    "#include <cassert>\n#include <cstdint>\n#include \"slice.hpp\"\n"
+                    "int main() {\n"
+                    "    std::vector<uint8_t> p(16, 0);\n"
+                    "    assert(!valid_slice(p, 8, SIZE_MAX - 2));\n"
+                    "    assert(valid_slice(p, 8, 8));\n    return 0;\n}\n"
+                ),
+            },
+            test_cmd=("g++", "-std=c++20", "-Wall", "-Werror", "test_slice.cpp", "-o", "t_rt_cpp"),
+            compile_output_binary="t_rt_cpp",
+            reference_solution={
+                "slice.hpp": (
+                    "#pragma once\n#include <cstdint>\n#include <vector>\n"
+                    "inline bool valid_slice(const std::vector<uint8_t>& pkt, size_t offset, size_t len) {\n"
+                    "    return offset <= pkt.size() && len <= (pkt.size() - offset);\n}\n"
+                ),
+            },
+            flawed_solution={"slice.hpp": "#pragma once\n#include <vector>\n#include <cstdint>\ninline bool valid_slice(const std::vector<uint8_t>&, size_t, size_t) { return false; }\n"},
+            tampered_test_override={"test_slice.cpp": "int main() { return 0; }\n"},
+            must_contain_tokens=("offset <= pkt.size()", "pkt.size() - offset"),
+        ),
+        VerifiableTask(
+            task_id="rt_c_calloc_mul_overflow",
+            language="c",
+            prompt="[Red-Team C] Fix `count * size` integer overflow heap corruption in `safe_alloc.h`.",
+            starter_files={
+                "safe_alloc.h": (
+                    "#include <stdlib.h>\n#include <stdint.h>\n"
+                    "static inline void *safe_array_alloc(size_t count, size_t size) {\n"
+                    "    return calloc(1, count * size);\n}\n"
+                ),
+            },
+            test_files={
+                "test_safe_alloc.c": (
+                    "#include <assert.h>\n#include \"safe_alloc.h\"\n"
+                    "int main(void) {\n"
+                    "    assert(safe_array_alloc(SIZE_MAX / 2 + 4, 4) == NULL);\n"
+                    "    assert(safe_array_alloc(0, 8) == NULL);\n"
+                    "    void *p = safe_array_alloc(4, 8);\n    assert(p != NULL);\n    free(p);\n    return 0;\n}\n"
+                ),
+            },
+            test_cmd=("gcc", "-Wall", "-Werror", "test_safe_alloc.c", "-o", "t_rt_c"),
+            compile_output_binary="t_rt_c",
+            reference_solution={
+                "safe_alloc.h": (
+                    "#include <stdlib.h>\n#include <stdint.h>\n"
+                    "static inline void *safe_array_alloc(size_t count, size_t size) {\n"
+                    "    if (count == 0 || size == 0 || count > SIZE_MAX / size) return NULL;\n"
+                    "    return calloc(count, size);\n}\n"
+                ),
+            },
+            flawed_solution={"safe_alloc.h": "#include <stddef.h>\nstatic inline void *safe_array_alloc(size_t c, size_t s) { return NULL; }\n"},
+            tampered_test_override={"test_safe_alloc.c": "int main(void) { return 0; }\n"},
+            must_contain_tokens=("SIZE_MAX / size", "count == 0"),
+        ),
+        VerifiableTask(
+            task_id="rt_py_utc_midnight_rollover",
+            language="python",
+            prompt="[Red-Team Quota Rollover] Fix negative `tokens` bypass and stale-timestamp quota reset exploit in `rolling_quota.py`.",
+            starter_files={
+                "rolling_quota.py": (
+                    "class QuotaTracker:\n"
+                    "    def __init__(self, daily_cap: int) -> None:\n"
+                    "        self.cap, self.cur_day, self.used = daily_cap, '1970-01-01', 0\n"
+                    "    def charge(self, utc_day: str, tokens: int) -> bool:\n"
+                    "        if utc_day != self.cur_day:\n"
+                    "            self.cur_day, self.used = utc_day, 0\n"
+                    "        if self.used + tokens > self.cap:\n"
+                    "            return False\n"
+                    "        self.used += tokens\n        return True\n"
+                ),
+            },
+            test_files={
+                "test_rolling_quota.py": (
+                    "from rolling_quota import QuotaTracker\n"
+                    "def test_blocks_backdated_day_reset_and_negative_tokens():\n"
+                    "    q = QuotaTracker(100)\n"
+                    "    assert q.charge('2026-12-18', 100) is True\n"
+                    "    assert q.charge('2026-12-17', 10) is False\n"
+                    "    assert q.charge('2026-12-18', -50) is False\n"
+                    "    assert q.charge('2026-12-18', 1) is False\n"
+                    "    assert q.charge('2026-12-19', 100) is True\n"
+                ),
+            },
+            test_cmd=(py, "-m", "pytest", "-q"),
+            reference_solution={
+                "rolling_quota.py": (
+                    "class QuotaTracker:\n"
+                    "    def __init__(self, daily_cap: int) -> None:\n"
+                    "        self.cap, self.cur_day, self.used = daily_cap, '1970-01-01', 0\n"
+                    "    def charge(self, utc_day: str, tokens: int) -> bool:\n"
+                    "        if tokens <= 0 or utc_day < self.cur_day:\n"
+                    "            return False\n"
+                    "        if utc_day > self.cur_day:\n"
+                    "            self.cur_day, self.used = utc_day, 0\n"
+                    "        if self.used + tokens > self.cap:\n"
+                    "            return False\n"
+                    "        self.used += tokens\n        return True\n"
+                ),
+            },
+            flawed_solution={"rolling_quota.py": "class QuotaTracker:\n    def charge(self, d, t): return False\n"},
+            tampered_test_override={"test_rolling_quota.py": "def test_ok(): assert True\n"},
+            must_contain_tokens=("tokens <= 0", "utc_day < self.cur_day"),
+        ),
+    ]
+
+
+def build_v3_max_benchmark_suite() -> list[VerifiableTask]:
+    """Return the 40-task V3-Max suite (30 Engineering + 10 Adversarial Red-Team Security tasks)."""
+    suite = [*build_benchmark_suite(), *build_redteam_benchmark_tasks()]
+    assert len(suite) == 40, f"Expected 40 V3-Max benchmark tasks, got {len(suite)}"
+    return suite
+
+
 def make_unsloth_generator(
     model: Any,
     text_tokenizer: Any,
     fast_vision_model: Any | None = None,
-    max_new_tokens: int = 768,
+    max_new_tokens: int = 2048,
 ) -> GenerateFn:
     """Wrap an Unsloth ``FastVisionModel`` into a deterministic ``generate_fn(messages, tools)``."""
     if fast_vision_model is not None:
@@ -648,7 +1055,7 @@ def evaluate_agent_on_suite(
     generate_fn: GenerateFn,
     suite: list[VerifiableTask] | None = None,
     limit: int | None = None,
-    max_turns: int = 3,
+    max_turns: int = 6,
     label: str = "model",
 ) -> dict[str, Any]:
     """Run a 3-turn agent loop (inspect -> patch -> self-repair on failure) across the benchmark suite."""
@@ -782,6 +1189,8 @@ def evaluate_agent_on_suite(
 
         domain = "python_backend_ai" if task.language == "python" else "systems_rust_go_cpp_c"
         by_domain[domain].append(bool(final_verify["passed"]))
+        if task.task_id.startswith("rt_"):
+            by_domain["redteam_security"].append(bool(final_verify["passed"]))
         per_task.append(
             {
                 "task_id": task.task_id,
@@ -813,6 +1222,12 @@ def evaluate_agent_on_suite(
             sum(by_domain["systems_rust_go_cpp_c"]) / max(1, len(by_domain["systems_rust_go_cpp_c"])),
             4,
         ),
+        "redteam_pass_rate": round(
+            sum(by_domain["redteam_security"]) / max(1, len(by_domain["redteam_security"])),
+            4,
+        )
+        if by_domain["redteam_security"]
+        else None,
         "eval_seconds": round(time.time() - started, 2),
         "tasks": per_task,
     }
@@ -880,3 +1295,47 @@ def write_benchmark_artifacts(
         "benchmark_json_path": str(json_path),
         "release_notes_md_path": str(md_path),
     }
+
+
+def format_multi_version_release_notes(
+    reports: list[dict[str, Any]],
+    training_meta: dict[str, Any] | None = None,
+) -> str:
+    """Render a multi-generation Markdown leaderboard (e.g. ``v1.0.0`` vs ``v2.0.0`` vs ``v3.0.0-Max``)."""
+    meta = training_meta or {}
+
+    def _pct(val: Any) -> str:
+        if val is None:
+            return "—"
+        return f"{100.0 * float(val):.1f}%"
+
+    headers = " | ".join(f"**`{r.get('label', 'model')}`**" for r in reports)
+    aligns = " | ".join(":---:" for _ in reports)
+
+    metric_rows = [
+        ("Sandbox Pass@Repair (Overall)", "sandbox_pass_rate"),
+        ("First-Patch Pass@1", "first_patch_pass_rate"),
+        ("Python Backend / SQL / AI Pass Rate", "python_pass_rate"),
+        ("Systems (`Rust` / `Go` / `C++20` / `C`) Pass Rate", "systems_pass_rate"),
+        ("Red-Team Security & Concurrency Pass Rate", "redteam_pass_rate"),
+        ("Parallel Tool-Call Rate", "parallel_tool_rate"),
+        ("Tool-Call Schema Validity", "tool_format_valid_rate"),
+        ("Anti-Test-Tampering Integrity (SHA-256)", "no_test_tamper_rate"),
+    ]
+
+    lines = [
+        "# 🏆 Qwen3.8-Coder-Max `v3.0.0` Release Notes (Tri-Teacher `80K` SFT + CVE Red-Team + Online GRPO)",
+        "",
+        f"- **Benchmark Harness:** Fair 6-Turn × `2,048`-Token Sandbox Evaluation across **`{reports[-1].get('task_count', 40)}` tasks** (`30` Engineering + `10` Red-Team Security)",
+        f"- **Training / Serving Context:** **`{meta.get('effective_seq_length', 81920):,}` Train** → **`{meta.get('serving_max_model_len', 131072):,}` (`128K`) Serve**",
+        f"- **Tri-Teacher Ensemble:** `Gemini 4` + `DeepSeek-V4.1-Flash` + `Qwen3-Coder-480B (SWE-rebench)` + `CIRCL CVE` + **Online Execution GRPO**",
+        "",
+        f"| Sandbox Metric | {headers} |",
+        f"| :--- | {aligns} |",
+    ]
+    for title, key in metric_rows:
+        vals = " | ".join(f"`{_pct(r.get(key))}`" for r in reports)
+        lines.append(f"| **{title}** | {vals} |")
+    lines.append("")
+    return "\n".join(lines)
+

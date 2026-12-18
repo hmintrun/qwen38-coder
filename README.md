@@ -37,6 +37,7 @@ All model checkpoints are hosted publicly on **[GitHub Releases](https://github.
 | Version | Status | Architecture & Context | Training Recipe | Key Metrics | Download & Run |
 | :--- | :---: | :--- | :--- | :--- | :--- |
 | **`v2.0.0`** | **Latest (Recommended)** | `Qwen3.8-27B` Language-Only LoRA (`r=32, α=64`, `248.9M` params)<br>**`32,768` Train & Serve Context** | Continued from `v1.0.0` · **4,839** `32K` trajectories (`38.0%` multi-round error recovery) with Assistant-Only Loss Masking (`lr=4e-5`) + **200-step Execution-Verified RPO/DPO** (`lr=5e-6, β=0.1`) | **`92.9%`** executed sandbox patch pass rate · **`100%`** parallel tool calling · **`100%`** anti-test-tampering · **`2.54s`** tool latency | [🚀 Try in Colab](https://colab.research.google.com/github/hmintrun/qwen38-coder/blob/main/notebooks/03_Try_Qwen38_Coder_Public.ipynb)<br>[📥 Release `v2.0.0` (`841.7 MB`)](https://github.com/hmintrun/qwen38-coder/releases/tag/v2.0.0) |
+| **`v3.0.0-Max`** | **Training Pipeline Ready** | `Qwen3.8-27B` Language-Only LoRA (`r=32, α=64`)<br>**`80K` Train / `128K` Serve Context** | **Tri-Teacher Ensemble** (`Gemini 4` + `DeepSeek-V4.1-Flash` + `Qwen3-Coder-480B` `SWE-rebench`) + **`CIRCL` Real-World CVE Red-Team Patches** + **True Online Execution-Verified GRPO** (`G=4` compiler-scored rollouts) | Fair 6-Turn × `2,048`-token **40-Task Suite** (`30` Engineering + `10` Red-Team Security/Race tasks) | [🔥 Train `v3.0.0-Max` on Colab Ultra](https://colab.research.google.com/github/hmintrun/qwen38-coder/blob/main/notebooks/05_Ultra_V3_Max_TriTeacher_80K_GRPO.ipynb) |
 | **`v1.0.0`** | Fast Baseline | `Qwen3.8-27B` Language-Only LoRA (`r=32, α=64`, `248.9M` params)<br>`16,384` Train / `32,768` Serve | **6,167** multi-language trajectories (`3,999` parallel-tool traces from `DeepSeek-V4.1-Flash-1214` + `SWE-Hero`/`SWE-smith`) · 2.0 epochs (`1,542` steps) | `train_loss = 0.0741` · **`88.9%`** executed patch pass rate · Fast 2-turn single-file edits | [📥 Release `v1.0.0` (`841.7 MB`)](https://github.com/hmintrun/qwen38-coder/releases/tag/v1.0.0) |
 
 <details>
@@ -234,13 +235,14 @@ Qwen3.8-Coder is trained end-to-end on 6 deterministic workspace tools (`src/col
 
 ## Reproducing or Extending the Training Pipeline
 
-The repository includes the full distillation, training, DPO verification, and evaluation suite (`109` unit & integration tests):
+The repository includes the full distillation, training, DPO/GRPO verification, and evaluation suite (`125` unit & integration tests):
 
 - **Stage-1 Distillation & QLoRA (`v1.0.0`):** [`notebooks/01_Ultra_Distill_And_Train_Qwen38_27B.ipynb`](notebooks/01_Ultra_Distill_And_Train_Qwen38_27B.ipynb) (`src/colab_coder/distill_deepseek.py`, `dataset_mixer.py`, `train_ultra.py` — supports `smoke_test`, `full_train`, and CPU `local_dry_run` with `DEEPSEEK_API_KEY` in Colab Secrets).
 - **Stage-2 `32K` SFT + Execution-Verified RPO/DPO (`v2.0.0`):** [`notebooks/04_Ultra_V2_Upgrade_32K_And_DPO.ipynb`](notebooks/04_Ultra_V2_Upgrade_32K_And_DPO.ipynb) (`src/colab_coder/assistant_mask_collator.py`, `hard_recovery_gen.py`, `verify_dpo.py`, `eval_benchmark.py`, `train_v2.py`).
+- **Stage-3 `80K` Tri-Teacher + CIRCL CVE Red-Team + Online Execution GRPO (`v3.0.0-Max`):** [`notebooks/05_Ultra_V3_Max_TriTeacher_80K_GRPO.ipynb`](notebooks/05_Ultra_V3_Max_TriTeacher_80K_GRPO.ipynb) (`src/colab_coder/tri_teacher_v3.py`, `online_grpo.py`, `train_v3_max.py` — enforces hard real-time USD circuit-breakers `<= $7.50` Gemini / `<= $2.80` DeepSeek and unlocks `128K` FP8 KV-cache serving).
 - **Local Verification & Bridge Scripts:**
   ```powershell
-  # Run the full 109-test suite (CPU dry-run + sandbox anti-tamper + config AST checks)
+  # Run the full 125-test suite (CPU dry-run + sandbox anti-tamper + GRPO + config AST checks)
   uv run --extra dev pytest -q
   .\scripts\run_smoke_test.ps1
 

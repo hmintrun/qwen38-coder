@@ -116,6 +116,24 @@ def select_serving_strategy(vram_gb: float, gpu_name: str = "") -> dict[str, Any
     return {"engine": "vllm", "quantization": "int8_per_channel_weight_only"}
 
 
+def recommended_max_model_len(vram_gb: float, gpu_name: str = "") -> int:
+    """Return optimal ``--max-model-len`` by GPU VRAM (128K on G4 96GB, 64K on 80GB, 32K on 24-40GB)."""
+    _ = gpu_name
+    if vram_gb >= 88.0:
+        return 131072
+    if vram_gb >= 48.0:
+        return 65536
+    return 32768
+
+
+def recommended_kv_cache_dtype(vram_gb: float, gpu_name: str = "") -> str | None:
+    """Enable ``fp8`` KV-cache (~4.0 GB per 128K tokens on Qwen3.8) on Ada/Hopper/Blackwell GPUs."""
+    low = (gpu_name or "").lower()
+    if vram_gb >= 38.0 and any(t in low for t in ("blackwell", "rtx pro 6000", "h100", "h200", "l40", "ada")):
+        return "fp8"
+    return None
+
+
 # --------------------------------------------------------------------------------------
 # vLLM command / process
 # --------------------------------------------------------------------------------------
