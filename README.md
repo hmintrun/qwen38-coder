@@ -72,18 +72,16 @@ Click **[Open in Colab](https://colab.research.google.com/github/hmintrun/qwen38
 
 ---
 
-### 2. Deploy an OpenAI-Compatible `vLLM` Server (Single 24GB+ GPU)
-
-Download the `v2.0.0` LoRA adapter and launch `vLLM` with native Qwen3 reasoning and tool-call parsers:
+### 2. Deploy an OpenAI-Compatible API Server (24GB L4 / RTX 4090 up to 80GB+ A100 / H100 / Blackwell)
 
 ```bash
 curl -L -o qwen38-27b-coder-v2.0.0-lora.zip \
   https://github.com/hmintrun/qwen38-coder/releases/download/v2.0.0/qwen38-27b-coder-v2.0.0-lora.zip
 unzip qwen38-27b-coder-v2.0.0-lora.zip -d ./qwen38-coder-v2-lora
 
+# Option A — High-Throughput vLLM on >=40GB GPUs (Ada / Hopper / Blackwell FP8, or omit --quantization for BF16 on A100 80GB)
 vllm serve unsloth/Qwen3.8-27B \
-  --quantization bitsandbytes \
-  --load-format bitsandbytes \
+  --quantization fp8 \
   --served-model-name qwen38-coder \
   --enable-lora \
   --lora-modules qwen38-coder=./qwen38-coder-v2-lora \
@@ -96,6 +94,13 @@ vllm serve unsloth/Qwen3.8-27B \
   --gpu-memory-utilization 0.92 \
   --port 8000 \
   --api-key "$PERSONAL_CODER_API_KEY"
+
+# Option B — Single 24GB GPU (NVIDIA L4 / RTX 3090 / 4090, ~16.5 GB 4-bit VRAM, SSE streaming + native tool_calls)
+python -m colab_coder.serve_pro --unsloth-worker \
+  --model-dir unsloth/Qwen3.8-27B \
+  --lora-dir ./qwen38-coder-v2-lora \
+  --max-model-len 32768 \
+  --port 8000
 ```
 
 > **Tip — Serve on Google Colab L4 24GB in 1 Click:** Open [`notebooks/02_Pro5TB_Serve_vLLM_L4.ipynb`](https://colab.research.google.com/github/hmintrun/qwen38-coder/blob/main/notebooks/02_Pro5TB_Serve_vLLM_L4.ipynb) to automatically download `v2.0.0` from GitHub Releases (or stage merged 4-bit weights from Google Drive), expose an HTTPS `*.trycloudflare.com/v1` endpoint (or `colab ssh` tunnel), and run a 30-minute idle auto-shutdown watchdog (`runtime.unassign()`).

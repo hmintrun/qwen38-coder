@@ -34,7 +34,12 @@ from colab_coder.hard_recovery_gen import (
     reclaim_long_trajectories_from_v1,
 )
 from colab_coder.schema import ChatMessage, TrajectoryRecord, estimate_trajectory_tokens
-from colab_coder.serve_pro import build_vllm_serve_command
+from colab_coder.serve_pro import (
+    build_vllm_serve_command,
+    normalize_openai_messages_for_qwen_jinja,
+    select_serving_strategy,
+    split_think_and_tool_calls,
+)
 from colab_coder.train_ultra import render_fallback_chatml, validate_rendered_trajectory
 from colab_coder.train_v2 import (
     V2UpgradeConfig,
@@ -454,6 +459,36 @@ def test_vllm_parallel_serving_flags_and_notebooks_03_04_contracts() -> None:
     assert "--enable-prefix-caching" in cmd
     assert cmd[cmd.index("--kv-cache-dtype") + 1] == "fp8"
     assert cmd[cmd.index("--max-num-seqs") + 1] == "8"
+
+    # Verify 2026 vLLM non-bitsandbytes strategy selector & Unsloth OpenAI server parsers
+    assert select_serving_strategy(22.5, "NVIDIA L4") == {"engine": "unsloth_4bit", "quantization": None}
+    assert select_serving_strategy(95.0, "NVIDIA RTX PRO 6000 Blackwell") == {"engine": "vllm", "quantization": "fp8"}
+    assert select_serving_strategy(80.0, "NVIDIA A100-SXM4-80GB") == {"engine": "vllm", "quantization": None}
+    assert select_serving_strategy(39.5, "NVIDIA A100-SXM4-40GB") == {
+        "engine": "vllm",
+        "quantization": "int8_per_channel_weight_only",
+    }
+
+    parsed_out = split_think_and_tool_calls(
+        "Check files first.\n</think>\n<tool_call>\n<function=list_dir>\n<parameter=path>\n.\n</parameter>\n</function>\n</tool_call><|im_end|>"
+    )
+    assert parsed_out["reasoning_content"] == "Check files first."
+    assert parsed_out["content"] is None
+    assert len(parsed_out["tool_calls"]) == 1
+    assert parsed_out["tool_calls"][0]["function"]["name"] == "list_dir"
+
+    norm_msgs = normalize_openai_messages_for_qwen_jinja(
+        [
+            {"role": "user", "content": [{"type": "text", "text": "Fix bug"}]},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "list_dir", "arguments": '{"path": "."}'}}],
+            },
+        ]
+    )
+    assert norm_msgs[0]["content"] == "Fix bug"
+    assert norm_msgs[1]["tool_calls"][0]["function"]["arguments"] == {"path": "."}
 
     for nb_path in (NB03, NB04):
         raw = nb_path.read_text(encoding="utf-8")

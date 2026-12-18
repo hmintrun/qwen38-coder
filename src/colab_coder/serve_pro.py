@@ -12,22 +12,28 @@ Building blocks used by ``notebooks/02_Pro5TB_Serve_vLLM_L4.ipynb``:
 
 from __future__ import annotations
 
+import argparse
+import http.server
 import json
 import logging
 import os
 import re
 import secrets
 import shutil
+import socketserver
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
 from colab_coder.schema import MAX_SEQ_LENGTH_DEFAULT, SERVED_MODEL_NAME
+from colab_coder.verify_dpo import parse_tool_calls_from_text
 
 logger = logging.getLogger("colab_coder.serve_pro")
 
@@ -87,6 +93,27 @@ def load_serving_manifest(drive_root: Path | str) -> dict[str, Any] | None:
     if not path.is_file():
         return None
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def select_serving_strategy(vram_gb: float, gpu_name: str = "") -> dict[str, Any]:
+    """Pick the optimal serving engine & quantization for 2026 vLLM (which dropped bitsandbytes).
+
+    * ``< 38 GB`` (e.g. Colab Pro **L4 24GB**, RTX 3090/4090): uses ``unsloth_4bit`` OpenAI server
+      (~16.5 GB VRAM at 32K context), because 27B in FP8/INT8 needs ~28 GB (> 24 GB) and modern
+      vLLM removed ``--quantization bitsandbytes``.
+    * ``>= 38 GB`` on Ada/Hopper/Blackwell (**G4 RTX PRO 6000 96GB**, **H100 80GB**, **L40S 48GB**):
+      uses ``vllm`` with native hardware ``--quantization fp8`` on base + LoRA.
+    * ``>= 64 GB`` on Ampere (**A100 80GB**): uses ``vllm`` native ``bfloat16`` (``quantization=None``).
+    * ``38..64 GB`` on Ampere (**A100 40GB**): uses ``vllm`` ``int8_per_channel_weight_only``.
+    """
+    low_name = (gpu_name or "").lower()
+    if vram_gb < 38.0:
+        return {"engine": "unsloth_4bit", "quantization": None}
+    if any(tag in low_name for tag in ("blackwell", "rtx pro 6000", "h100", "h200", "l40", "ada", "4090", "5090")):
+        return {"engine": "vllm", "quantization": "fp8"}
+    if vram_gb >= 64.0:
+        return {"engine": "vllm", "quantization": None}
+    return {"engine": "vllm", "quantization": "int8_per_channel_weight_only"}
 
 
 # --------------------------------------------------------------------------------------
@@ -313,3 +340,368 @@ def make_vllm_activity_probe(port: int = 8000, api_key: str = "") -> Callable[[]
         return busy or progressed
 
     return probe
+
+
+# --------------------------------------------------------------------------------------
+# Built-in Unsloth 4-bit OpenAI-Compatible Server (for L4 24GB & universal fallback)
+# --------------------------------------------------------------------------------------
+_THINK_BLOCK_RE = re.compile(r"<think>\s*(.*?)\s*</think>", re.DOTALL)
+_TOOL_BLOCK_RE = re.compile(r"<tool_call>.*?</tool_call>", re.DOTALL)
+
+
+def split_think_and_tool_calls(raw_completion: str) -> dict[str, Any]:
+    """Parse raw Qwen3.8 output into OpenAI ``content``, ``reasoning_content``, and ``tool_calls``."""
+    cleaned = (raw_completion or "").replace("<|im_end|>", "").replace("<|endoftext|>", "").strip()
+    reasoning_parts: list[str] = []
+
+    for match in _THINK_BLOCK_RE.finditer(cleaned):
+        if match.group(1).strip():
+            reasoning_parts.append(match.group(1).strip())
+    cleaned = _THINK_BLOCK_RE.sub("", cleaned)
+
+    # Handle implicit opening <think> emitted inside generation prompt
+    if "</think>" in cleaned:
+        before, after = cleaned.split("</think>", 1)
+        if before.strip():
+            reasoning_parts.insert(0, before.strip())
+        cleaned = after
+
+    parsed_tools = parse_tool_calls_from_text(cleaned)
+    openai_tool_calls = [
+        {
+            "id": f"call_{uuid.uuid4().hex[:12]}",
+            "type": "function",
+            "function": {
+                "name": tc["name"],
+                "arguments": json.dumps(tc["arguments"], ensure_ascii=False),
+            },
+        }
+        for tc in parsed_tools
+    ]
+    visible = _TOOL_BLOCK_RE.sub("", cleaned).strip()
+    return {
+        "content": visible or None,
+        "reasoning_content": "\n\n".join(reasoning_parts) if reasoning_parts else None,
+        "tool_calls": openai_tool_calls or None,
+    }
+
+
+def normalize_openai_messages_for_qwen_jinja(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Flatten OpenAI/OpenCode content-part arrays and dict-decode tool_call arguments for Qwen3.8 Jinja."""
+    normalized: list[dict[str, Any]] = []
+    for raw_msg in messages or []:
+        msg = dict(raw_msg)
+        content = msg.get("content")
+        if isinstance(content, list):
+            parts: list[str] = []
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    parts.append(str(part.get("text") or ""))
+                elif isinstance(part, str):
+                    parts.append(part)
+            msg["content"] = "\n".join(parts)
+        elif content is None:
+            msg["content"] = ""
+
+        if msg.get("tool_calls"):
+            fixed_calls: list[dict[str, Any]] = []
+            for tc in msg["tool_calls"]:
+                tc_copy = dict(tc)
+                fn = dict(tc_copy.get("function") or {})
+                raw_args = fn.get("arguments", {})
+                if isinstance(raw_args, str):
+                    try:
+                        decoded = json.loads(raw_args) if raw_args.strip() else {}
+                        fn["arguments"] = decoded if isinstance(decoded, dict) else {"value": decoded}
+                    except json.JSONDecodeError:
+                        fn["arguments"] = {}
+                tc_copy["function"] = fn
+                fixed_calls.append(tc_copy)
+            msg["tool_calls"] = fixed_calls
+        normalized.append(msg)
+    return normalized
+
+
+def launch_unsloth_server(
+    model_dir: str,
+    lora_dir: str | None = None,
+    port: int = 8000,
+    api_key: str = "",
+    max_model_len: int = MAX_SEQ_LENGTH_DEFAULT,
+    log_path: Path | str = "/content/vllm_server.log",
+) -> subprocess.Popen:
+    """Start the built-in 4-bit Unsloth OpenAI-compatible server in the background."""
+    cmd = [
+        sys.executable,
+        "-m",
+        "colab_coder.serve_pro",
+        "--unsloth-worker",
+        "--model-dir",
+        str(model_dir),
+        "--port",
+        str(port),
+        "--max-model-len",
+        str(max_model_len),
+    ]
+    if lora_dir:
+        cmd += ["--lora-dir", str(lora_dir)]
+    env = dict(os.environ)
+    src_parent = str(Path(__file__).resolve().parents[1])
+    env["PYTHONPATH"] = src_parent + os.pathsep + env.get("PYTHONPATH", "")
+    if api_key:
+        env["PERSONAL_CODER_API_KEY"] = api_key
+    log_file = Path(log_path)
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    handle = log_file.open("ab")
+    return subprocess.Popen(cmd, stdout=handle, stderr=subprocess.STDOUT, env=env)
+
+
+def _run_unsloth_http_worker(
+    model_dir: str,
+    lora_dir: str | None,
+    port: int,
+    api_key: str,
+    max_model_len: int,
+) -> int:  # pragma: no cover - CUDA runtime worker
+    import unsloth  # noqa: F401
+    from unsloth import FastVisionModel
+    import torch
+
+    print(f"[Unsloth 4-bit Server] Loading model={model_dir} lora={lora_dir} max_len={max_model_len} ...", flush=True)
+    model, processor = FastVisionModel.from_pretrained(
+        model_name=model_dir,
+        max_seq_length=max_model_len,
+        load_in_4bit=True,
+    )
+    if lora_dir:
+        from peft import PeftModel
+
+        model = PeftModel.from_pretrained(model, lora_dir)
+    FastVisionModel.for_inference(model)
+    text_tokenizer = getattr(processor, "tokenizer", processor)
+    gen_lock = threading.Lock()
+    stats = {"running": 0, "success": 0}
+
+    class _ThreadedServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _check_auth(self) -> bool:
+            if not api_key:
+                return True
+            auth = self.headers.get("Authorization", "")
+            if auth == f"Bearer {api_key}":
+                return True
+            body = b'{"error":{"message":"Unauthorized","type":"auth_error"}}'
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return False
+
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            if path == "/health":
+                self._send_json(200, {"status": "ok"})
+                return
+            if not self._check_auth():
+                return
+            if path == "/v1/models":
+                self._send_json(
+                    200,
+                    {
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": SERVED_MODEL_NAME,
+                                "object": "model",
+                                "created": int(time.time()),
+                                "owned_by": "qwen38-coder",
+                            }
+                        ],
+                    },
+                )
+                return
+            if path == "/metrics":
+                txt = (
+                    f'vllm:num_requests_running{{model_name="{SERVED_MODEL_NAME}"}} {float(stats["running"])}\n'
+                    f'vllm:num_requests_waiting{{model_name="{SERVED_MODEL_NAME}"}} 0.0\n'
+                    f'vllm:request_success_total{{model_name="{SERVED_MODEL_NAME}"}} {float(stats["success"])}\n'
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(txt)))
+                self.end_headers()
+                self.wfile.write(txt)
+                return
+            self._send_json(404, {"error": {"message": f"Unknown endpoint {path}"}})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if not self._check_auth():
+                return
+            path = self.path.split("?", 1)[0]
+            if path != "/v1/chat/completions":
+                self._send_json(404, {"error": {"message": f"Unknown endpoint {path}"}})
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            req_data = json.loads(self.rfile.read(length).decode("utf-8"))
+            messages = normalize_openai_messages_for_qwen_jinja(req_data.get("messages") or [])
+            tools = req_data.get("tools") or None
+            max_tokens = min(int(req_data.get("max_tokens") or req_data.get("max_completion_tokens") or 4096), 8192)
+            temperature = float(req_data.get("temperature") if req_data.get("temperature") is not None else 0.2)
+            stream = bool(req_data.get("stream", False))
+
+            stats["running"] += 1
+            try:
+                with gen_lock, torch.no_grad():
+                    try:
+                        prompt = text_tokenizer.apply_chat_template(
+                            messages,
+                            tools=tools,
+                            tokenize=False,
+                            add_generation_prompt=True,
+                        )
+                    except Exception:  # noqa: BLE001
+                        prompt = text_tokenizer.apply_chat_template(
+                            messages,
+                            tokenize=False,
+                            add_generation_prompt=True,
+                        )
+                    inputs = text_tokenizer(
+                        prompt,
+                        return_tensors="pt",
+                        truncation=True,
+                        max_length=max(1024, max_model_len - max_tokens),
+                    ).to(model.device)
+                    prompt_toks = int(inputs["input_ids"].shape[-1])
+                    gen_kwargs: dict[str, Any] = {"max_new_tokens": max_tokens}
+                    if temperature > 0.01:
+                        gen_kwargs.update(do_sample=True, temperature=temperature, top_p=0.95)
+                    else:
+                        gen_kwargs.update(do_sample=False)
+                    out_ids = model.generate(**inputs, **gen_kwargs)
+                    new_ids = out_ids[0][prompt_toks:]
+                    comp_toks = int(new_ids.shape[-1])
+                    raw_text = text_tokenizer.decode(new_ids, skip_special_tokens=False)
+
+                parsed = split_think_and_tool_calls(raw_text)
+                finish_reason = "tool_calls" if parsed["tool_calls"] else "stop"
+                cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
+                created = int(time.time())
+                usage = {
+                    "prompt_tokens": prompt_toks,
+                    "completion_tokens": comp_toks,
+                    "total_tokens": prompt_toks + comp_toks,
+                }
+                stats["success"] += 1
+
+                if not stream:
+                    msg_out: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": parsed["content"] if parsed["content"] is not None else ("" if not parsed["tool_calls"] else None),
+                    }
+                    if parsed["reasoning_content"]:
+                        msg_out["reasoning_content"] = parsed["reasoning_content"]
+                    if parsed["tool_calls"]:
+                        msg_out["tool_calls"] = parsed["tool_calls"]
+                    self._send_json(
+                        200,
+                        {
+                            "id": cid,
+                            "object": "chat.completion",
+                            "created": created,
+                            "model": SERVED_MODEL_NAME,
+                            "choices": [{"index": 0, "message": msg_out, "finish_reason": finish_reason}],
+                            "usage": usage,
+                        },
+                    )
+                    return
+
+                # OpenAI SSE streaming response (compatible with OpenCode / Roo Code / Cline / AI SDK)
+                chunks: list[dict[str, Any]] = [
+                    {"role": "assistant", "content": ""},
+                ]
+                if parsed["reasoning_content"]:
+                    chunks.append({"reasoning_content": parsed["reasoning_content"]})
+                if parsed["content"]:
+                    chunks.append({"content": parsed["content"]})
+                if parsed["tool_calls"]:
+                    chunks.append(
+                        {
+                            "tool_calls": [
+                                {"index": idx, **tc}
+                                for idx, tc in enumerate(parsed["tool_calls"])
+                            ]
+                        }
+                    )
+
+                sse_parts: list[str] = []
+                for delta in chunks:
+                    frame = {
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": SERVED_MODEL_NAME,
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                    }
+                    sse_parts.append(f"data: {json.dumps(frame, ensure_ascii=False)}\n\n")
+                final_frame = {
+                    "id": cid,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": SERVED_MODEL_NAME,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                    "usage": usage,
+                }
+                sse_parts.append(f"data: {json.dumps(final_frame, ensure_ascii=False)}\n\n")
+                sse_parts.append("data: [DONE]\n\n")
+                payload_bytes = "".join(sse_parts).encode("utf-8")
+
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Content-Length", str(len(payload_bytes)))
+                self.end_headers()
+                self.wfile.write(payload_bytes)
+            finally:
+                stats["running"] = max(0, stats["running"] - 1)
+
+    server = _ThreadedServer(("0.0.0.0", port), _Handler)
+    print(f"[Unsloth 4-bit Server] Listening on http://0.0.0.0:{port}/v1 (model={SERVED_MODEL_NAME})", flush=True)
+    server.serve_forever()
+    return 0
+
+
+def _main_cli(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m colab_coder.serve_pro")
+    parser.add_argument("--unsloth-worker", action="store_true")
+    parser.add_argument("--model-dir", default=LOCAL_MODEL_DIR_DEFAULT)
+    parser.add_argument("--lora-dir", default="")
+    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--max-model-len", type=int, default=MAX_SEQ_LENGTH_DEFAULT)
+    args = parser.parse_args(argv)
+    if args.unsloth_worker:
+        return _run_unsloth_http_worker(
+            model_dir=args.model_dir,
+            lora_dir=args.lora_dir or None,
+            port=args.port,
+            api_key=os.environ.get("PERSONAL_CODER_API_KEY", ""),
+            max_model_len=args.max_model_len,
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_main_cli())
