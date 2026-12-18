@@ -54,10 +54,12 @@ GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/opena
 GEMINI_FAST_TEACHER = "gemini-4-hydrogen"
 GEMINI_DEEP_TEACHER = "gemini-4-neon"
 GEMINI_MODEL_WATERFALL: tuple[str, ...] = (
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-3.8-flash",
     "gemini-3.6-flash",
     "gemini-3-flash-preview",
-    "gemini-4-hydrogen",
-    "gemini-3.8-flash",
 )
 
 V3_MAX_SEQ_LENGTH_DEFAULT = 81920
@@ -1264,10 +1266,7 @@ async def _distill_one_teacher_rollout(
             "messages": payload_msgs,
             "tools": tools_payload,
         }
-        if provider == "gemini":
-            if model_name.startswith("gemini-4"):
-                req_kwargs["reasoning_effort"] = "medium"
-        else:
+        if provider != "gemini":
             req_kwargs["extra_body"] = {"thinking": {"type": "enabled"}}
 
         try:
@@ -1419,8 +1418,8 @@ async def distill_tri_teacher_api_records(
         gemini_client = AsyncOpenAI(
             api_key=gem_key,
             base_url=GEMINI_OPENAI_BASE_URL,
-            timeout=28.0,
-            max_retries=1,
+            timeout=35.0,
+            max_retries=2,
         )
     if owns_ds:
         deepseek_client = AsyncOpenAI(
@@ -1466,8 +1465,14 @@ async def distill_tri_teacher_api_records(
                 use_long = (sc_idx % 4 == 0)
                 sc = build_v3_adversarial_scenario(sc_idx, long_context=use_long)
                 if provider == "gemini":
-                    # 70% primary responsive waterfall model + 30% secondary fast model, with waterfall fallback
-                    primary_idx = 0 if (sc_idx % 10) < 7 else min(1, len(live_gemini_models) - 1)
+                    # 70% Hydrogen (fast Gemini 4) + 20% Neon + 10% Carbon, with full waterfall fallback
+                    slot = sc_idx % 10
+                    if slot < 7:
+                        primary_idx = 0
+                    elif slot < 9:
+                        primary_idx = min(1, len(live_gemini_models) - 1)
+                    else:
+                        primary_idx = min(2, len(live_gemini_models) - 1)
                     candidate_models = live_gemini_models[primary_idx:] + live_gemini_models[:primary_idx]
                     model_id = candidate_models[0]
                 else:
@@ -1504,7 +1509,8 @@ async def distill_tri_teacher_api_records(
                                 flush=True,
                             )
 
-        workers = [asyncio.create_task(_worker()) for _ in range(min(needed, max(1, concurrency)))]
+        pool_workers = min(8, max(1, concurrency)) if provider == "gemini" else max(1, concurrency)
+        workers = [asyncio.create_task(_worker()) for _ in range(min(needed, pool_workers))]
         await asyncio.gather(*workers, return_exceptions=True)
 
     try:

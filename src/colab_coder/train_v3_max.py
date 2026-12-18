@@ -457,12 +457,24 @@ def _run_v3_gpu_pipeline(config: V3MaxConfig, layout: dict[str, Path]) -> dict[s
         dataset_stage3={"dataset_path": str(stage3_jsonl)},
     )
     v2_mix = layout["datasets"] / "v2_full_train_stage2_mix.jsonl"
-    if stage3_jsonl.is_file() and stage3_jsonl.stat().st_size > 0:
+    ledger_file = stage3_jsonl.with_name(f"{stage3_jsonl.stem}.budget_ledger.json")
+    ledger_data = json.loads(ledger_file.read_text(encoding="utf-8")) if ledger_file.is_file() else {}
+    needs_gemini_topup = (
+        not smoke
+        and bool((os.environ.get("GEMINI_API_KEY") or "").strip())
+        and config.max_gemini_usd >= 1.0
+        and float(ledger_data.get("gemini_spent_usd", 0.0)) < 0.25
+    )
+    if stage3_jsonl.is_file() and stage3_jsonl.stat().st_size > 0 and not needs_gemini_topup:
         print(f"[V3-Max Data] Reusing existing Stage-3 dataset: {stage3_jsonl}", flush=True)
-        ledger_file = stage3_jsonl.with_name(f"{stage3_jsonl.stem}.budget_ledger.json")
-        ledger_data = json.loads(ledger_file.read_text(encoding="utf-8")) if ledger_file.is_file() else {}
         ds_info: dict[str, Any] = {"dataset_path": str(stage3_jsonl), "reused_existing": True, "budget": ledger_data}
     else:
+        if needs_gemini_topup and stage3_jsonl.is_file():
+            print(
+                f"[V3-Max Data] Pre-billing mix had only ${float(ledger_data.get('gemini_spent_usd', 0.0)):.2f} Gemini spend; "
+                "preserving saved DeepSeek checkpoint and topping up full Gemini 4 (Hydrogen + Neon + Carbon)!",
+                flush=True,
+            )
         ds_info = build_v3_max_dataset(
             stage3_jsonl,
             v2_stage2_jsonl=v2_mix if v2_mix.is_file() else None,

@@ -159,8 +159,15 @@ def test_probe_responsive_gemini_models_filters_429_and_timeouts() -> None:
                 await asyncio.sleep(0.25)
             return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[]))])
 
+    assert GEMINI_MODEL_WATERFALL[:3] == ("gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon")
     client = SimpleNamespace(chat=SimpleNamespace(completions=_ProbeCompletions()))
-    responsive = asyncio.run(probe_responsive_gemini_models(client, timeout_s=0.05))
+    responsive = asyncio.run(
+        probe_responsive_gemini_models(
+            client,
+            candidates=("gemini-3.6-flash", "gemini-3-flash-preview", "gemini-4-hydrogen", "gemini-3.8-flash"),
+            timeout_s=0.05,
+        )
+    )
     assert responsive == ["gemini-3.6-flash", "gemini-3-flash-preview"]
     assert all("reasoning_effort" not in kw for kw in seen_kwargs)
 
@@ -491,9 +498,9 @@ def test_distill_tri_teacher_waterfall_fallback_and_reasoning_effort(tmp_path: P
                     return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[]))])
                 raise RuntimeError("429")
 
-            recorded_calls.append({"model": model, "has_reasoning": "reasoning_effort" in kwargs, "reasoning_effort": kwargs.get("reasoning_effort")})
-            if model == "gemini-3.6-flash":
-                raise RuntimeError("Transient 429 during rollout")
+            recorded_calls.append({"model": model, "has_reasoning": "reasoning_effort" in kwargs})
+            if model == "gemini-4-hydrogen":
+                raise RuntimeError("Transient 503 during rollout")
 
             tool_msgs = [m for m in msgs if m.get("role") == "tool"]
             if len(tool_msgs) == 0:
@@ -526,12 +533,11 @@ def test_distill_tri_teacher_waterfall_fallback_and_reasoning_effort(tmp_path: P
         )
     )
     assert len(records) == 1
-    assert records[0].source == "gemini:gemini-4-hydrogen"
-    # gemini-3.6-flash call had no reasoning_effort; fallback gemini-4-hydrogen used reasoning_effort="medium"
-    g3_calls = [c for c in recorded_calls if c["model"] == "gemini-3.6-flash"]
+    assert records[0].source == "gemini:gemini-3.6-flash"
     g4_calls = [c for c in recorded_calls if c["model"] == "gemini-4-hydrogen"]
-    assert g3_calls and all(not c["has_reasoning"] for c in g3_calls)
-    assert g4_calls and all(c["reasoning_effort"] == "medium" for c in g4_calls)
+    g3_calls = [c for c in recorded_calls if c["model"] == "gemini-3.6-flash"]
+    assert g4_calls and g3_calls
+    assert all(not c["has_reasoning"] for c in recorded_calls)
     # 2 rollout turns * 600 effective completion tokens = 1200 completion tokens
     assert budget.gemini_tokens["prompt"] == 2000
     assert budget.gemini_tokens["completion"] == 1200
