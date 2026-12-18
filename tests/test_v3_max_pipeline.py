@@ -737,3 +737,102 @@ def test_notebook_05_and_02_ast_unsloth_order_and_unassign() -> None:
     assert try_nodes, "Expected try/finally block in nb5-train cell"
     finally_dump = "\n".join(ast.dump(stmt) for stmt in try_nodes[0].finalbody)
     assert "unassign" in finally_dump
+
+
+def test_gemini_multiturn_rollout_preserves_thought_signature_wire_format(tmp_path: Path) -> None:
+    import types
+    from openai.types.chat import ChatCompletionMessage
+
+    class _StrictGemini4Completions:
+        async def create(self, **kwargs: Any) -> Any:
+            msgs = kwargs["messages"]
+            # Probe call (single user prompt 'ping')
+            if len(msgs) == 1 and msgs[0].get("content") == "ping":
+                return types.SimpleNamespace(
+                    choices=[types.SimpleNamespace(message=ChatCompletionMessage(role="assistant", content="pong"))],
+                    usage=types.SimpleNamespace(prompt_tokens=8, completion_tokens=2, total_tokens=16),
+                )
+
+            # Enforce Gemini 3/4 OpenAI-compat multi-turn validation rules (HTTP 400 otherwise!)
+            for m in msgs:
+                if m["role"] == "assistant" and m.get("tool_calls"):
+                    assert "content" not in m or m["content"] != "", "Empty content with tool_calls causes Gemini 400"
+                    sig = (
+                        m["tool_calls"][0]
+                        .get("extra_content", {})
+                        .get("google", {})
+                        .get("thought_signature")
+                    )
+                    if not sig:
+                        raise RuntimeError("Error code: 400 - missing thought_signature in functionCall parts")
+                if m["role"] == "tool":
+                    assert "name" not in m, "Strict OpenAI tool message param omits name"
+                    assert m.get("content"), "Tool content must be non-empty"
+
+            assistant_turns = sum(1 for m in msgs if m["role"] == "assistant")
+            if assistant_turns == 0:
+                msg = ChatCompletionMessage.model_validate(
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "fc-read-1",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": "{}"},
+                                "extra_content": {"google": {"thought_signature": "SIG_TURN_1"}},
+                            }
+                        ],
+                    }
+                )
+            elif assistant_turns == 1:
+                msg = ChatCompletionMessage.model_validate(
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "fc-write-2",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": json.dumps({"path": "patched.py", "content": "x = 1\n"}),
+                                },
+                                "extra_content": {"google": {"thought_signature": "SIG_TURN_2"}},
+                            },
+                            {
+                                "id": "fc-run-2",
+                                "type": "function",
+                                "function": {"name": "run_command", "arguments": json.dumps({"command": "pytest -q"})},
+                            },
+                        ],
+                    }
+                )
+            else:
+                msg = ChatCompletionMessage.model_validate(
+                    {"role": "assistant", "content": "Patched and verified cleanly."}
+                )
+
+            return types.SimpleNamespace(
+                choices=[types.SimpleNamespace(message=msg)],
+                usage=types.SimpleNamespace(prompt_tokens=400, completion_tokens=120, total_tokens=780),
+            )
+
+    strict_client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=_StrictGemini4Completions()))
+    budget = TriTeacherBudgetTracker(max_gemini_usd=2.0, max_deepseek_usd=0.0, ledger_path=tmp_path / "ledger.json")
+    records = asyncio.run(
+        distill_tri_teacher_api_records(
+            tmp_path / "ckpt.jsonl",
+            budget=budget,
+            gemini_target=2,
+            deepseek_target=0,
+            gemini_client=strict_client,
+            concurrency=2,
+        )
+    )
+    assert len(records) == 2
+    assert all("+verified-scaffold" not in r.source for r in records)
+    assert all(r.has_parallel_tools for r in records)
+    for rec in records:
+        rendered = render_fallback_chatml(rec)
+        assert validate_rendered_trajectory(rec, rendered) == []

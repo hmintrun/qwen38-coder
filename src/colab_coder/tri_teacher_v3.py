@@ -1249,6 +1249,10 @@ async def _distill_one_teacher_rollout(
         ChatMessage(role="system", content=SYSTEM_PROMPT_CODER),
         ChatMessage(role="user", content=sc.prompt),
     ]
+    wire_messages: list[dict[str, Any]] = [
+        {"role": "system", "content": SYSTEM_PROMPT_CODER},
+        {"role": "user", "content": sc.prompt},
+    ]
     tools_payload = GEMINI_SAFE_TOOLS if provider == "gemini" else CODING_AGENT_TOOLS
     wrote_exploit_test = False
     patched_vuln = False
@@ -1260,10 +1264,9 @@ async def _distill_one_teacher_rollout(
         if not can_call:
             return None
 
-        payload_msgs = [m.model_dump(exclude_none=True) for m in history]
         req_kwargs: dict[str, Any] = {
             "model": model_name,
-            "messages": payload_msgs,
+            "messages": wire_messages,
             "tools": tools_payload,
         }
         if provider != "gemini":
@@ -1289,6 +1292,7 @@ async def _distill_one_teacher_rollout(
         budget.record_usage(provider, model_name, p_toks, c_toks, total_tokens=t_toks)
 
         msg = resp.choices[0].message
+        raw_msg_dump = msg.model_dump(exclude_none=True) if hasattr(msg, "model_dump") else {}
         raw_content = str(getattr(msg, "content", None) or "")
         reasoning = str(getattr(msg, "reasoning_content", None) or "").strip()
         for th_m in _THINK_TAG_EXTRACT_RE.finditer(raw_content):
@@ -1297,6 +1301,7 @@ async def _distill_one_teacher_rollout(
         clean_content = _THINK_TAG_EXTRACT_RE.sub("", raw_content).strip()
 
         calls: list[ToolCallItem] = []
+        wire_tool_calls: list[dict[str, Any]] = []
         for idx_tc, tc in enumerate(getattr(msg, "tool_calls", None) or ()):
             fn_obj = getattr(tc, "function", None)
             fn_name = str(getattr(fn_obj, "name", "") or "")
@@ -1304,12 +1309,24 @@ async def _distill_one_teacher_rollout(
             if isinstance(fn_args, dict):
                 fn_args = json.dumps(fn_args, ensure_ascii=False)
             if fn_name in TOOL_NAMES:
+                tc_id = str(getattr(tc, "id", "") or f"{provider}_{len(history)}_{idx_tc}")
+                norm_args = str(fn_args or "{}")
                 calls.append(
                     ToolCallItem(
-                        id=str(getattr(tc, "id", "") or f"{provider}_{len(history)}_{idx_tc}"),
-                        function=ToolFunctionCall(name=fn_name, arguments=str(fn_args or "{}")),
+                        id=tc_id,
+                        function=ToolFunctionCall(name=fn_name, arguments=norm_args),
                     )
                 )
+                raw_tc = tc.model_dump(exclude_none=True) if hasattr(tc, "model_dump") else {}
+                wire_tc: dict[str, Any] = {
+                    "id": tc_id,
+                    "type": "function",
+                    "function": {"name": fn_name, "arguments": norm_args},
+                }
+                tc_extra = raw_tc.get("extra_content") or getattr(tc, "extra_content", None)
+                if tc_extra is not None:
+                    wire_tc["extra_content"] = tc_extra
+                wire_tool_calls.append(wire_tc)
         if len(calls) >= 2:
             saw_parallel = True
 
@@ -1321,6 +1338,18 @@ async def _distill_one_teacher_rollout(
                 tool_calls=calls or None,
             )
         )
+        wire_assistant: dict[str, Any] = {"role": "assistant"}
+        if clean_content or not wire_tool_calls:
+            wire_assistant["content"] = clean_content
+        if wire_tool_calls:
+            wire_assistant["tool_calls"] = wire_tool_calls
+        msg_extra = raw_msg_dump.get("extra_content") or getattr(msg, "extra_content", None)
+        if msg_extra is not None:
+            wire_assistant["extra_content"] = msg_extra
+        if provider == "deepseek" and reasoning:
+            wire_assistant["reasoning_content"] = reasoning
+        wire_messages.append(wire_assistant)
+
         if not calls:
             break
 
@@ -1359,7 +1388,9 @@ async def _distill_one_teacher_rollout(
                 out = sc.pass_log if patched_vuln else sc.exploit_fail_log
             else:
                 out = "Unsupported tool."
-            history.append(ChatMessage(role="tool", tool_call_id=tc.id, name=fn, content=out))
+            safe_out = out if out else "(empty)"
+            history.append(ChatMessage(role="tool", tool_call_id=tc.id, name=fn, content=safe_out))
+            wire_messages.append({"role": "tool", "tool_call_id": tc.id, "content": safe_out})
 
     if not patched_vuln or run_count < 1:
         scaffold = adversarial_scenario_to_trajectory(sc)
