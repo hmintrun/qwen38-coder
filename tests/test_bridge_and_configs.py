@@ -16,11 +16,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIGS_DIR = REPO_ROOT / "configs"
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 README_PATH = REPO_ROOT / "README.md"
+README_VI_PATH = REPO_ROOT / "README_VI.md"
 
 POWERSHELL_SCRIPTS = (
     "setup_local_bridge.ps1",
     "push_to_gdrive.ps1",
     "run_smoke_test.ps1",
+    "configure_opencode.ps1",
 )
 
 
@@ -126,6 +128,9 @@ def test_powershell_scripts_ast_parse_cleanly_without_bash_operators(script_name
         assert {"SmokeOutDir"}.issubset(params)
         assert "colab_coder.train_ultra" in source
         assert "local_dry_run" in source
+    elif script_name == "configure_opencode.ps1":
+        assert {"BaseUrl", "ApiKey", "ConfigPath", "DryRun"}.issubset(params)
+        assert "colab-vllm/qwen38-coder" in source
 
 
 def test_push_to_gdrive_dry_run_creates_valid_bundle(tmp_path: Path) -> None:
@@ -191,16 +196,15 @@ def test_setup_local_bridge_check_only_exits_cleanly() -> None:
     assert '"mode":  "check_only"' in proc.stdout or '"mode": "check_only"' in proc.stdout
 
 
-def test_readme_vietnamese_operational_playbook() -> None:
+def test_readme_english_model_card_and_vietnamese_playbook() -> None:
     assert README_PATH.is_file(), f"Missing {README_PATH}"
     content = README_PATH.read_text(encoding="utf-8")
-    assert len(content.strip()) > 500
+    assert len(content.strip()) > 1500
 
-    # Verify Vietnamese diacritics and operational keywords
-    vietnamese_markers = ("Hướng dẫn", "huấn luyện", "Vận hành", "máy")
-    assert any(marker in content for marker in vietnamese_markers)
-
-    required_terms = (
+    required_english_terms = (
+        "Open-Weights Autonomous Software Engineering Model",
+        "v2.0.0",
+        "v1.0.0",
         "Qwen3.8-27B",
         "DeepSeek-V4.1-Flash-1214",
         "DEEPSEEK_API_KEY",
@@ -209,10 +213,19 @@ def test_readme_vietnamese_operational_playbook() -> None:
         "runtime.unassign()",
         "L4",
         "02_Pro5TB_Serve_vLLM_L4.ipynb",
+        "03_Try_Qwen38_Coder_Public.ipynb",
         "configs/vscode_agent_provider.json",
         "setup_local_bridge.ps1",
         "push_to_gdrive.ps1",
         "run_smoke_test.ps1",
+        "configure_opencode.ps1",
+        "colab-vllm/qwen38-coder",
+        "README_VI.md",
     )
-    for term in required_terms:
-        assert term in content, f"README.md missing required operational term: {term}"
+    for term in required_english_terms:
+        assert term in content, f"README.md missing required model-card term: {term}"
+
+    assert README_VI_PATH.is_file(), f"Missing {README_VI_PATH}"
+    vi_content = README_VI_PATH.read_text(encoding="utf-8")
+    vietnamese_markers = ("Hướng dẫn", "huấn luyện", "Vận hành", "máy")
+    assert any(marker in vi_content for marker in vietnamese_markers)
