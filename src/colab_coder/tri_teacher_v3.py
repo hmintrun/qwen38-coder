@@ -53,6 +53,12 @@ logger = logging.getLogger("colab_coder.tri_teacher_v3")
 GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 GEMINI_FAST_TEACHER = "gemini-4-hydrogen"
 GEMINI_DEEP_TEACHER = "gemini-4-neon"
+GEMINI_MODEL_WATERFALL: tuple[str, ...] = (
+    "gemini-3.6-flash",
+    "gemini-3-flash-preview",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+)
 
 V3_MAX_SEQ_LENGTH_DEFAULT = 81920
 V3_SERVE_SEQ_LENGTH_DEFAULT = 131072
@@ -65,6 +71,12 @@ CIRCL_CVE_DATASET = "CIRCL/vulnerability-cwe-patch"
 
 # Conservative per-1M-token USD ceiling rates (guarantees actual billing <= tracked ledger!)
 _PRICE_PER_1M_USD: dict[str, tuple[float, float]] = {
+    "gemini-3.8-flash": (1.00, 5.00),
+    "gemini-3.7-flash": (0.85, 4.50),
+    "gemini-3.6-flash": (0.75, 4.50),
+    "gemini-3.5-flash": (0.60, 3.50),
+    "gemini-3-flash-preview": (0.50, 3.00),
+    "gemini-flash-latest": (0.60, 3.50),
     "gemini-4-hydrogen": (1.50, 7.50),
     "gemini-4-neon": (4.00, 20.00),
     "gemini-4-carbon": (4.00, 20.00),
@@ -129,23 +141,26 @@ class TriTeacherBudgetTracker:
         model: str,
         prompt_tokens: int,
         completion_tokens: int,
+        total_tokens: int = 0,
     ) -> float:
         default_rate = (2.00, 10.00) if provider == "gemini" else (0.35, 1.40)
         in_rate, out_rate = _PRICE_PER_1M_USD.get(model, default_rate)
-        cost = (max(0, int(prompt_tokens)) * in_rate + max(0, int(completion_tokens)) * out_rate) / 1_000_000.0
+        effective_prompt = max(0, int(prompt_tokens))
+        effective_completion = max(0, int(completion_tokens), int(total_tokens) - effective_prompt)
+        cost = (effective_prompt * in_rate + effective_completion * out_rate) / 1_000_000.0
 
         with self._lock:
             if provider == "gemini":
                 self.gemini_spent_usd += cost
                 self.gemini_calls += 1
-                self.gemini_tokens["prompt"] += max(0, int(prompt_tokens))
-                self.gemini_tokens["completion"] += max(0, int(completion_tokens))
+                self.gemini_tokens["prompt"] += effective_prompt
+                self.gemini_tokens["completion"] += effective_completion
                 should_flush = self.gemini_calls % 10 == 0 or self.gemini_spent_usd >= self.max_gemini_usd
             else:
                 self.deepseek_spent_usd += cost
                 self.deepseek_calls += 1
-                self.deepseek_tokens["prompt"] += max(0, int(prompt_tokens))
-                self.deepseek_tokens["completion"] += max(0, int(completion_tokens))
+                self.deepseek_tokens["prompt"] += effective_prompt
+                self.deepseek_tokens["completion"] += effective_completion
                 should_flush = self.deepseek_calls % 10 == 0 or self.deepseek_spent_usd >= self.max_deepseek_usd
 
         if should_flush:
@@ -1186,8 +1201,39 @@ def adversarial_scenario_to_trajectory(sc: V3AdversarialScenario) -> TrajectoryR
 
 
 # --------------------------------------------------------------------------------------
-# Live Multi-Turn Teacher Rollout Driver (Gemini 4 & DeepSeek-V4.1 with Budget Guards)
+# Live Multi-Turn Teacher Rollout Driver (Gemini Waterfall & DeepSeek-V4.1 with Budget Guards)
 # --------------------------------------------------------------------------------------
+async def probe_responsive_gemini_models(
+    client: Any,
+    candidates: tuple[str, ...] = GEMINI_MODEL_WATERFALL,
+    timeout_s: float = 12.0,
+) -> list[str]:
+    """Concurrently probe Gemini candidates and return responsive models in waterfall order."""
+    if client is None or not candidates:
+        return list(candidates[:2])
+
+    async def _probe_one(model_name: str) -> str | None:
+        try:
+            await asyncio.wait_for(
+                client.chat.completions.create(
+                    model=model_name,
+                    messages=[{"role": "user", "content": "Call list_dir on ."}],
+                    tools=GEMINI_SAFE_TOOLS[:1],
+                ),
+                timeout=timeout_s,
+            )
+            return model_name
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Gemini health probe skipped %s (%s)", model_name, exc)
+            return None
+
+    results = await asyncio.gather(*(_probe_one(m) for m in candidates))
+    responsive = [m for m in results if m is not None]
+    if not responsive:
+        return list(candidates[:2])
+    return responsive
+
+
 async def _distill_one_teacher_rollout(
     client: Any,
     provider: Literal["gemini", "deepseek"],
@@ -1219,13 +1265,16 @@ async def _distill_one_teacher_rollout(
             "tools": tools_payload,
         }
         if provider == "gemini":
-            req_kwargs["reasoning_effort"] = "high"
+            if model_name.startswith("gemini-4"):
+                req_kwargs["reasoning_effort"] = "medium"
         else:
             req_kwargs["extra_body"] = {"thinking": {"type": "enabled"}}
 
         try:
             resp = await client.chat.completions.create(**req_kwargs)
         except Exception:  # noqa: BLE001
+            if "reasoning_effort" not in req_kwargs and "extra_body" not in req_kwargs:
+                raise
             # Retry once without optional reasoning flag (e.g. if a Gemini tier rejects reasoning_effort)
             req_kwargs.pop("reasoning_effort", None)
             req_kwargs.pop("extra_body", None)
@@ -1234,10 +1283,11 @@ async def _distill_one_teacher_rollout(
         usage = getattr(resp, "usage", None)
         p_toks = int(getattr(usage, "prompt_tokens", 0) or 0)
         c_toks = int(getattr(usage, "completion_tokens", 0) or 0)
-        if p_toks == 0 and c_toks == 0:
+        t_toks = int(getattr(usage, "total_tokens", 0) or 0)
+        if p_toks == 0 and c_toks == 0 and t_toks == 0:
             p_toks = sum(len(m.content or "") for m in history) // 4
             c_toks = 350
-        budget.record_usage(provider, model_name, p_toks, c_toks)
+        budget.record_usage(provider, model_name, p_toks, c_toks, total_tokens=t_toks)
 
         msg = resp.choices[0].message
         raw_content = str(getattr(msg, "content", None) or "")
@@ -1366,9 +1416,24 @@ async def distill_tri_teacher_api_records(
     owns_gem = gemini_client is None and bool(gem_key)
     owns_ds = deepseek_client is None and bool(ds_key)
     if owns_gem:
-        gemini_client = AsyncOpenAI(api_key=gem_key, base_url=GEMINI_OPENAI_BASE_URL)
+        gemini_client = AsyncOpenAI(
+            api_key=gem_key,
+            base_url=GEMINI_OPENAI_BASE_URL,
+            timeout=28.0,
+            max_retries=1,
+        )
     if owns_ds:
-        deepseek_client = AsyncOpenAI(api_key=ds_key, base_url=DEEPSEEK_BASE_URL)
+        deepseek_client = AsyncOpenAI(
+            api_key=ds_key,
+            base_url=DEEPSEEK_BASE_URL,
+            timeout=45.0,
+            max_retries=2,
+        )
+
+    live_gemini_models: list[str] = list(GEMINI_MODEL_WATERFALL[:2])
+    if gemini_client is not None and gemini_target > 0:
+        live_gemini_models = await probe_responsive_gemini_models(gemini_client)
+        logger.info("Responsive Gemini waterfall models: %s", live_gemini_models)
 
     lock = asyncio.Lock()
 
@@ -1401,25 +1466,27 @@ async def distill_tri_teacher_api_records(
                 use_long = (sc_idx % 4 == 0)
                 sc = build_v3_adversarial_scenario(sc_idx, long_context=use_long)
                 if provider == "gemini":
-                    # 85% Hydrogen (fast/cost-efficient) + 15% Neon (deepest Red-Team architecture)
-                    model_id = GEMINI_DEEP_TEACHER if (sc_idx % 7 == 0) else GEMINI_FAST_TEACHER
+                    # 70% primary responsive waterfall model + 30% secondary fast model, with waterfall fallback
+                    primary_idx = 0 if (sc_idx % 10) < 7 else min(1, len(live_gemini_models) - 1)
+                    candidate_models = live_gemini_models[primary_idx:] + live_gemini_models[:primary_idx]
+                    model_id = candidate_models[0]
                 else:
+                    candidate_models = [DEEPSEEK_TEACHER_MODEL]
                     model_id = DEEPSEEK_TEACHER_MODEL
 
                 expected_id = f"{provider}-{model_id}-{sc.scenario_id}"
                 if expected_id in done_ids:
                     continue
-                try:
-                    rec = await _distill_one_teacher_rollout(client, provider, model_id, sc, budget)
-                except Exception as exc:  # noqa: BLE001
-                    if provider == "gemini" and model_id == GEMINI_DEEP_TEACHER:
-                        try:
-                            rec = await _distill_one_teacher_rollout(client, provider, GEMINI_FAST_TEACHER, sc, budget)
-                        except Exception:  # noqa: BLE001
+
+                rec: TrajectoryRecord | None = None
+                for attempt_idx, cand_model in enumerate(candidate_models):
+                    try:
+                        rec = await _distill_one_teacher_rollout(client, provider, cand_model, sc, budget)
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("%s rollout failed on %s with %s (%s)", provider, sc.scenario_id, cand_model, exc)
+                        if attempt_idx + 1 >= len(candidate_models):
                             rec = None
-                    else:
-                        logger.warning("%s rollout failed on %s (%s)", provider, sc.scenario_id, exc)
-                        rec = None
                 if rec is None:
                     continue
                 async with lock:

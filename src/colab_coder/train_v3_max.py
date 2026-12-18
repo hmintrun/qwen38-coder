@@ -246,6 +246,38 @@ def _write_v3_summaries(layout: dict[str, Path], summary: dict[str, Any]) -> Pat
     return v3_path
 
 
+def write_v3_heartbeat(logs_dir: Path, phase: str, **details: Any) -> Path:
+    """Publish the current phase so Drive readers always see a complete JSON record."""
+    payload = {
+        "version": "v3.0.0-Max",
+        "phase": phase,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        **details,
+    }
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    path = logs_dir / "v3_live_heartbeat.json"
+    data = json.dumps(payload, indent=2, ensure_ascii=False, default=str)
+    handle = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=logs_dir, prefix=f".{path.stem}.", suffix=".tmp", delete=False
+    )
+    tmp = Path(handle.name)
+    try:
+        with handle:
+            handle.write(data)
+        for attempt in range(3):
+            try:
+                tmp.replace(path)
+                break
+            except PermissionError:
+                # A reader or concurrent replacement can briefly lock the snapshot on Windows.
+                if attempt == 2:
+                    raise
+                time.sleep(0.05)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return path
+
+
 # --------------------------------------------------------------------------------------
 # CPU Local Dry-Run Verification Path
 # --------------------------------------------------------------------------------------
@@ -379,6 +411,7 @@ def _run_v3_local_dry_run(config: V3MaxConfig, layout: dict[str, Path]) -> dict[
         **_dataset_stats(records),
     }
     _write_v3_summaries(layout, summary)
+    write_v3_heartbeat(layout["logs"], "dry_run_completed", status=summary["status"])
     return summary
 
 
@@ -397,11 +430,19 @@ def _run_v3_gpu_pipeline(config: V3MaxConfig, layout: dict[str, Path]) -> dict[s
         raise RuntimeError(f"run_mode={config.run_mode!r} requires a CUDA GPU; use local_dry_run on CPU.")
 
     smoke = config.run_mode == "v3_smoke_test"
+    gpu = torch.cuda.get_device_name(0)
     total_vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
     geom = select_v3_seq_and_batch_geometry(total_vram_gb, config.max_seq_length)
     effective_seq_len = geom["effective_seq_length"]
+    write_v3_heartbeat(
+        layout["logs"],
+        "gpu_initialized",
+        gpu=gpu,
+        total_vram_gb=round(total_vram_gb, 2),
+        effective_seq_length=effective_seq_len,
+    )
     print(
-        f"[V3-Max GPU] {torch.cuda.get_device_name(0)} ({total_vram_gb:.1f} GB) -> "
+        f"[V3-Max GPU] {gpu} ({total_vram_gb:.1f} GB) -> "
         f"train_seq_length={effective_seq_len:,} (serve={config.serving_max_model_len:,}), "
         f"bs={geom['per_device_train_batch_size']}, grad_accum={geom['gradient_accumulation_steps']}",
         flush=True,
@@ -409,6 +450,12 @@ def _run_v3_gpu_pipeline(config: V3MaxConfig, layout: dict[str, Path]) -> dict[s
 
     # 1. Build or reuse V3-Max Tri-Teacher + CVE + Long-Context 80K dataset
     stage3_jsonl = layout["datasets"] / f"{config.run_mode}_stage3_mix.jsonl"
+    write_v3_heartbeat(
+        layout["logs"],
+        "phase1_dataset_building",
+        loaded_samples=0,
+        dataset_stage3={"dataset_path": str(stage3_jsonl)},
+    )
     v2_mix = layout["datasets"] / "v2_full_train_stage2_mix.jsonl"
     if stage3_jsonl.is_file() and stage3_jsonl.stat().st_size > 0:
         print(f"[V3-Max Data] Reusing existing Stage-3 dataset: {stage3_jsonl}", flush=True)
@@ -439,6 +486,9 @@ def _run_v3_gpu_pipeline(config: V3MaxConfig, layout: dict[str, Path]) -> dict[s
         limit=config.target_samples_smoke if smoke else None,
     )
     stats_snapshot = _dataset_stats(records)
+    write_v3_heartbeat(
+        layout["logs"], "phase1_dataset_ready", loaded_samples=loaded_count, dataset_stage3=ds_info
+    )
 
     # 2. Load v2.0.0 LoRA checkpoint (or resume Stage-3 adapter if Phase 2 already completed)
     stage3_done_marker = layout["stage3_lora_adapter"] / "adapter_config.json"
@@ -450,6 +500,7 @@ def _run_v3_gpu_pipeline(config: V3MaxConfig, layout: dict[str, Path]) -> dict[s
     text_tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
 
     # 3. Fair 6-Turn × 2048-Token Baseline Snapshot on v2.0.0 (cached on Drive)
+    write_v3_heartbeat(layout["logs"], "phase2_v2_baseline_eval")
     full_40_suite = build_v3_max_benchmark_suite()
     eval_limit = config.eval_tasks_smoke if smoke else config.eval_tasks_full
     v2_fair_cache = layout["logs"] / f"v2_fair6turn_eval_{config.run_mode}.json"
@@ -480,6 +531,7 @@ def _run_v3_gpu_pipeline(config: V3MaxConfig, layout: dict[str, Path]) -> dict[s
         records.clear()
         gc.collect()
     else:
+        write_v3_heartbeat(layout["logs"], "phase2_stage3_sft_running")
         rendered_cache = Path(tempfile.gettempdir()) / f"colabcoder_v3_rendered_{config.run_mode}.jsonl"
         with rendered_cache.open("w", encoding="utf-8") as out_fh:
             for rec in records:
@@ -531,6 +583,7 @@ def _run_v3_gpu_pipeline(config: V3MaxConfig, layout: dict[str, Path]) -> dict[s
         torch.cuda.empty_cache()
 
     # 5. Phase 3: True Online Execution-Verified GRPO (G=4 live rollouts + compiler/pytest rewards)
+    write_v3_heartbeat(layout["logs"], "phase3_online_grpo_running", stage3_metrics=stage3_metrics)
     grpo_metrics = run_online_execution_grpo(
         model=model,
         text_tokenizer=text_tokenizer,
@@ -543,6 +596,7 @@ def _run_v3_gpu_pipeline(config: V3MaxConfig, layout: dict[str, Path]) -> dict[s
         kl_beta=config.grpo_kl_beta,
     )
 
+    write_v3_heartbeat(layout["logs"], "phase4_final_eval_and_packaging", grpo_metrics=grpo_metrics)
     model.save_pretrained(str(layout["v3_lora_adapter"]))
     tokenizer.save_pretrained(str(layout["v3_lora_adapter"]))
 
@@ -615,7 +669,7 @@ def _run_v3_gpu_pipeline(config: V3MaxConfig, layout: dict[str, Path]) -> dict[s
         "status": "trained",
         "version": "v3.0.0-Max",
         "run_mode": config.run_mode,
-        "gpu": torch.cuda.get_device_name(0),
+        "gpu": gpu,
         "total_vram_gb": round(total_vram_gb, 2),
         "peak_vram_gb": round(torch.cuda.max_memory_reserved() / (1024**3), 2),
         "effective_seq_length": effective_seq_len,
@@ -639,6 +693,9 @@ def _run_v3_gpu_pipeline(config: V3MaxConfig, layout: dict[str, Path]) -> dict[s
         "sanity_check": sanity,
     }
     _write_v3_summaries(layout, summary)
+    write_v3_heartbeat(
+        layout["logs"], "completed", release_package=release_pkg, peak_vram_gb=summary["peak_vram_gb"]
+    )
     return summary
 
 

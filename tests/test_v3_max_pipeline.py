@@ -56,6 +56,7 @@ from colab_coder.train_v3_max import (
     select_v3_seq_and_batch_geometry,
 )
 from colab_coder.tri_teacher_v3 import (
+    GEMINI_MODEL_WATERFALL,
     GEMINI_SAFE_TOOLS,
     TriTeacherBudgetTracker,
     adversarial_scenario_to_trajectory,
@@ -63,6 +64,7 @@ from colab_coder.tri_teacher_v3 import (
     cve_row_to_redteam_trajectory,
     distill_tri_teacher_api_records,
     parse_unified_diff_first_code_hunk,
+    probe_responsive_gemini_models,
     translate_openhands_trajectory_to_6tools,
 )
 from colab_coder.verify_dpo import verify_candidate_in_sandbox
@@ -113,6 +115,63 @@ def test_sanitize_tools_for_gemini_strips_additional_properties() -> None:
         "additionalProperties" in t["function"]["parameters"]
         for t in CODING_AGENT_TOOLS
     )
+
+
+def test_budget_tracker_counts_hidden_thinking_tokens_from_total_tokens() -> None:
+    tracker = TriTeacherBudgetTracker(max_gemini_usd=7.50, max_deepseek_usd=2.80)
+
+    # Hidden thinking tokens: total_tokens (1600) - prompt_tokens (1000) = 600 effective completion tokens
+    # Rate for gemini-3.6-flash: $0.75/1M prompt + $4.50/1M completion
+    # Expected cost = 1000 * 0.75e-6 + 600 * 4.50e-6 = 0.00075 + 0.00270 = 0.00345
+    cost = tracker.record_usage(
+        "gemini",
+        "gemini-3.6-flash",
+        prompt_tokens=1000,
+        completion_tokens=100,
+        total_tokens=1600,
+    )
+    assert cost == pytest.approx(0.00345, rel=1e-6)
+    assert tracker.gemini_tokens["prompt"] == 1000
+    assert tracker.gemini_tokens["completion"] == 600
+
+    # When total_tokens is omitted (0) or <= prompt_tokens, fall back to reported completion_tokens
+    cost_fallback = tracker.record_usage(
+        "gemini",
+        "gemini-3-flash-preview",
+        prompt_tokens=1000,
+        completion_tokens=100,
+        total_tokens=600,
+    )
+    assert cost_fallback == pytest.approx(1000 * 0.50e-6 + 100 * 3.00e-6, rel=1e-6)
+    assert tracker.gemini_tokens["completion"] == 700
+
+
+def test_probe_responsive_gemini_models_filters_429_and_timeouts() -> None:
+    seen_kwargs: list[dict[str, Any]] = []
+
+    class _ProbeCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            seen_kwargs.append(kwargs)
+            model = kwargs["model"]
+            if model == "gemini-4-hydrogen":
+                raise RuntimeError("HTTP 429 Too Many Requests")
+            if model == "gemini-3.8-flash":
+                await asyncio.sleep(0.25)
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[]))])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=_ProbeCompletions()))
+    responsive = asyncio.run(probe_responsive_gemini_models(client, timeout_s=0.05))
+    assert responsive == ["gemini-3.6-flash", "gemini-3-flash-preview"]
+    assert all("reasoning_effort" not in kw for kw in seen_kwargs)
+
+    # All-failing client falls back to first 2 candidates in GEMINI_MODEL_WATERFALL
+    class _FailingCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            raise RuntimeError("HTTP 503 Service Unavailable")
+
+    offline_client = SimpleNamespace(chat=SimpleNamespace(completions=_FailingCompletions()))
+    fallback = asyncio.run(probe_responsive_gemini_models(offline_client, timeout_s=0.05))
+    assert fallback == list(GEMINI_MODEL_WATERFALL[:2])
 
 
 # --------------------------------------------------------------------------------------
@@ -417,6 +476,65 @@ def test_distill_tri_teacher_api_records_mock_clients(tmp_path: Path) -> None:
     assert budget.deepseek_spent_usd > 0.0
     for rec in records:
         assert validate_rendered_trajectory(rec, render_fallback_chatml(rec)) == []
+
+
+def test_distill_tri_teacher_waterfall_fallback_and_reasoning_effort(tmp_path: Path) -> None:
+    recorded_calls: list[dict[str, Any]] = []
+
+    class _WaterfallCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            model = kwargs["model"]
+            msgs = kwargs["messages"]
+            # Probe call (1 user message, no system prompt)
+            if len(msgs) == 1 and msgs[0]["role"] == "user":
+                if model in ("gemini-3.6-flash", "gemini-4-hydrogen"):
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[]))])
+                raise RuntimeError("429")
+
+            recorded_calls.append({"model": model, "has_reasoning": "reasoning_effort" in kwargs, "reasoning_effort": kwargs.get("reasoning_effort")})
+            if model == "gemini-3.6-flash":
+                raise RuntimeError("Transient 429 during rollout")
+
+            tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+            if len(tool_msgs) == 0:
+                tcs = [
+                    SimpleNamespace(
+                        id="wf_1",
+                        function=SimpleNamespace(name="write_file", arguments=json.dumps({"path": "app/fix.py", "content": "OK = True\n"})),
+                    ),
+                    SimpleNamespace(
+                        id="wf_2",
+                        function=SimpleNamespace(name="run_command", arguments=json.dumps({"command": "pytest -q"})),
+                    ),
+                ]
+                msg = SimpleNamespace(content="", reasoning_content="Patch and verify.", tool_calls=tcs)
+            else:
+                msg = SimpleNamespace(content="Done.", reasoning_content="Verified.", tool_calls=[])
+            usage = SimpleNamespace(prompt_tokens=1000, completion_tokens=100, total_tokens=1600)
+            return SimpleNamespace(choices=[SimpleNamespace(message=msg)], usage=usage)
+
+    fake_gemini = SimpleNamespace(chat=SimpleNamespace(completions=_WaterfallCompletions()))
+    budget = TriTeacherBudgetTracker(max_gemini_usd=7.50, max_deepseek_usd=2.80)
+    records = asyncio.run(
+        distill_tri_teacher_api_records(
+            tmp_path / "wf.jsonl",
+            budget=budget,
+            gemini_target=1,
+            deepseek_target=0,
+            gemini_client=fake_gemini,
+            concurrency=1,
+        )
+    )
+    assert len(records) == 1
+    assert records[0].source == "gemini:gemini-4-hydrogen"
+    # gemini-3.6-flash call had no reasoning_effort; fallback gemini-4-hydrogen used reasoning_effort="medium"
+    g3_calls = [c for c in recorded_calls if c["model"] == "gemini-3.6-flash"]
+    g4_calls = [c for c in recorded_calls if c["model"] == "gemini-4-hydrogen"]
+    assert g3_calls and all(not c["has_reasoning"] for c in g3_calls)
+    assert g4_calls and all(c["reasoning_effort"] == "medium" for c in g4_calls)
+    # 2 rollout turns * 600 effective completion tokens = 1200 completion tokens
+    assert budget.gemini_tokens["prompt"] == 2000
+    assert budget.gemini_tokens["completion"] == 1200
 
 
 # --------------------------------------------------------------------------------------
